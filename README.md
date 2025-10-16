@@ -1,4 +1,5 @@
 
+> **Note:** This is an experimental repository to test the training performance of TinyRecursiveModels (TRM) on NVIDIA GPUs using CUDA.
 
 QUICK START to benchmark samples/sec on NVIDIA GPUs
 Original GitHub: https://github.com/AlexiaJM/TinyRecursiveModels
@@ -9,7 +10,8 @@ Notes (IRL benchmarking):
 - You can disable W&B with `WANDB_MODE=disabled` (as shown). To change epochs, pass `epochs=<N>` (defaults come from `config/cfg_pretrain.yaml`).
 - For multi-GPU on one node, prefer torchrun; example added under Experiments.
 - If `adam-atan2` fails to build/install on your system, training will automatically fall back to `torch.optim.Adam`. You can safely proceed; throughput numbers remain comparable for quick tests.
-- To change batch size, modify `global_batch_size=<N>` in the command. Increase until you hit OOM, then step down. Throughput often scales with batch size up to a point; adjust `arch.halt_max_steps` if needed to fit VRAM.
+- To change batch size, modify `global_batch_size=<N>` in the command. Increase until you hit OOM, then step down. Throughput often scales with batch size up to a point; keep `arch.halt_max_steps=16` for performance (it typically doesn't affect VRAM since only one iteration is backpropagated).
+- On compute capability 12.1 (sm121), CUDA scheduling is set to `cudaDeviceScheduleSpin` to remove per-sync latency; override via `TRM_FORCE_CUDA_SPIN=1`. This mirrors the approach merged upstream in llama.cpp; see [CUDA: Changing the CUDA scheduling strategy to spin](https://github.com/ggml-org/llama.cpp/pull/16585).
 - test with different global_batch_size=60.
 RTX 5070 with 12GB , batch 60 archies 120.6 samples/s
 

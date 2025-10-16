@@ -1,6 +1,7 @@
 from typing import Optional, Any, Sequence, List
 from dataclasses import dataclass
 import os
+import ctypes
 import math
 import json
 import time
@@ -92,6 +93,71 @@ class PretrainConfig(pydantic.BaseModel):
     freeze_weights: bool = False # If True, freeze weights and only learn the embeddings
     # Quick test controls
     skip_eval: bool = False  # If True, skip evaluation and checkpointing
+
+
+def _maybe_set_cuda_schedule_spin() -> None:
+    """Set cudaDeviceScheduleSpin to reduce latency on sm121 (Hopper Next) or if forced.
+
+    Notes:
+    - We try to call cudaSetDeviceFlags(cudaDeviceScheduleSpin) via libcudart before
+      other CUDA runtime calls. If it fails, we silently continue.
+    - Users can force this behavior by setting TRM_FORCE_CUDA_SPIN=1.
+    """
+    try:
+        debug = os.environ.get("TRM_CUDA_SPIN_DEBUG", "0") == "1"
+        force = os.environ.get("TRM_FORCE_CUDA_SPIN", "0") == "1"
+        major_minor = None
+        torch_available = False
+        try:
+            # Import torch lazily to query capability; may initialize runtime on some setups
+            import torch  # noqa: WPS433
+
+            torch_available = torch.cuda.is_available()
+            if torch_available:
+                dev = torch.cuda.current_device()
+                major_minor = torch.cuda.get_device_capability(dev)
+        except Exception as e:
+            if debug:
+                print(f"[SPIN] Torch capability query failed: {e}")
+
+        should_spin = force or (major_minor == (12, 1))
+        if not should_spin:
+            if debug:
+                reason = []
+                if not force:
+                    reason.append("TRM_FORCE_CUDA_SPIN!=1")
+                if major_minor != (12, 1):
+                    reason.append(f"capability={major_minor if major_minor else 'unknown'} != (12, 1)")
+                if not torch_available:
+                    reason.append("torch.cuda.is_available()==False")
+                print(f"[SPIN] Skipping spin scheduling: {'; '.join(reason)}")
+            return
+
+        # cudaDeviceScheduleSpin = 1 per CUDA runtime API
+        cudaDeviceScheduleSpin = 0x01
+        try:
+            libcudart = ctypes.CDLL("libcudart.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError as e:
+            if debug:
+                print(f"[SPIN] Failed to load libcudart.so: {e}")
+            return
+        try:
+            func = libcudart.cudaSetDeviceFlags
+            func.argtypes = [ctypes.c_uint]
+            func.restype = ctypes.c_int
+            rc = func(cudaDeviceScheduleSpin)
+            if rc != 0:
+                if debug:
+                    print(f"[SPIN] cudaSetDeviceFlags returned {rc}, not applying")
+            else:
+                print("Set CUDA scheduling: cudaDeviceScheduleSpin")
+        except Exception as e:
+            if debug:
+                print(f"[SPIN] cudaSetDeviceFlags call failed: {e}")
+    except Exception as e:
+        # Best-effort only; ignore any failures
+        if os.environ.get("TRM_CUDA_SPIN_DEBUG", "0") == "1":
+            print(f"[SPIN] Unexpected error: {e}")
 
 @dataclass
 class TrainState:
@@ -580,6 +646,9 @@ def launch(hydra_config: DictConfig):
     RANK = 0
     WORLD_SIZE = 1
     CPU_PROCESS_GROUP = None
+
+    # Best-effort: set spin scheduling for sm121 or when forced
+    _maybe_set_cuda_schedule_spin()
 
     # Initialize distributed training if in distributed environment (e.g. torchrun)
     if "LOCAL_RANK" in os.environ:
