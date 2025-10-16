@@ -2,6 +2,8 @@ from typing import Optional, Any, Sequence, List
 from dataclasses import dataclass
 import os
 import math
+import json
+import time
 import yaml
 import shutil
 import copy
@@ -17,12 +19,18 @@ import coolname
 import hydra
 import pydantic
 from omegaconf import DictConfig
-from adam_atan2 import AdamATan2
+# from adam_atan2 import AdamATan2  # Temporarily disabled due to missing backend
+try:
+    from adam_atan2 import AdamATan2
+except ImportError:
+    print("⚠️  adam_atan2 not available, using torch.optim.Adam as fallback")
+    from torch.optim import Adam as AdamATan2
 
 from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig, PuzzleDatasetMetadata
 from utils.functions import load_model_class, get_model_source_path
 from models.sparse_embedding import CastedSparseEmbeddingSignSGD_Distributed
 from models.ema import EMAHelper
+from gpu_monitor import log_gpu_metrics, print_gpu_status
 
 
 class LossConfig(pydantic.BaseModel):
@@ -82,6 +90,8 @@ class PretrainConfig(pydantic.BaseModel):
     ema: bool = False # use Exponential-Moving-Average
     ema_rate: float = 0.999 # EMA-rate
     freeze_weights: bool = False # If True, freeze weights and only learn the embeddings
+    # Quick test controls
+    skip_eval: bool = False  # If True, skip evaluation and checkpointing
 
 @dataclass
 class TrainState:
@@ -130,7 +140,33 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
     with torch.device("cuda"):
         model: nn.Module = model_cls(model_cfg)
         print(model)
+        # Print number of parameters
+        num_params = sum(p.numel() for p in model.parameters())
+        num_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(f"Number of parameters: {num_params:,} (trainable: {num_trainable:,})")
+        # Print total number of training examples (pairs)
+        total_train_examples = int(train_metadata.total_puzzles * train_metadata.mean_puzzle_examples)
+        print(f"Total training examples (pairs): {total_train_examples:,}")
+
+        # Wrap with loss head but inspect parameters before compile
         model = loss_head_cls(model, **config.arch.loss.__pydantic_extra__)  # type: ignore
+        if rank == 0:
+            state = model.state_dict()
+            param_info = {k: {"shape": list(v.shape), "numel": int(v.numel())} for k, v in state.items()}
+            total_numel = sum(x["numel"] for x in param_info.values())
+            print("Parameter shapes/sizes:")
+            print(f"  Total tensors: {len(param_info)} | Total numel: {total_numel:,}")
+            # Human-friendly list
+            for name, info in param_info.items():
+                print(f"  - {name:<55} shape={str(info['shape']):<18} numel={info['numel']:,}")
+            # Save pretty JSON for tooling
+            if config.checkpoint_path is not None:
+                try:
+                    os.makedirs(config.checkpoint_path, exist_ok=True)
+                    with open(os.path.join(config.checkpoint_path, "param_shapes.json"), "w") as f:
+                        json.dump(param_info, f, indent=2)
+                except Exception:
+                    pass
         if "DISABLE_COMPILE" not in os.environ:
             model = torch.compile(model)  # type: ignore
 
@@ -371,10 +407,12 @@ def evaluate(
         carry = None
         processed_batches = 0
         
+        # Progress bar for evaluation batches (IterableDataset has no len)
+        eval_pbar = tqdm.tqdm(disable=(rank != 0))
         for set_name, batch, global_batch_size in eval_loader:
             processed_batches += 1
             if rank == 0:
-                print(f"Processing batch {processed_batches}: {set_name}")
+                eval_pbar.set_description(f"Eval: {set_name}")
             
             # To device
             batch = {k: v.cuda() for k, v in batch.items()}
@@ -393,7 +431,8 @@ def evaluate(
                     break
 
             if rank == 0:
-                print(f"  Completed inference in {inference_steps} steps")
+                eval_pbar.set_postfix_str(f"steps={inference_steps}")
+                eval_pbar.update(1)
 
             for collection in (batch, preds):
                 for k, v in collection.items():
@@ -420,6 +459,10 @@ def evaluate(
             metric_values[set_id] += torch.stack([metrics[k] for k in metric_keys])
 
             del metrics
+
+        # Close progress bar
+        if rank == 0:
+            eval_pbar.close()
 
         # concatenate save preds
         save_preds = {k: torch.cat(v, dim=0) for k, v in save_preds.items()}
@@ -567,16 +610,20 @@ def launch(hydra_config: DictConfig):
     assert config.epochs % train_epochs_per_iter == 0, "Eval interval must be a divisor of total epochs."
 
     train_loader, train_metadata = create_dataloader(config, "train", test_set_mode=False, epochs_per_iter=train_epochs_per_iter, global_batch_size=config.global_batch_size, rank=RANK, world_size=WORLD_SIZE)
-    try:
-        eval_loader,  eval_metadata  = create_dataloader(config, "test", test_set_mode=True, epochs_per_iter=1, global_batch_size=config.global_batch_size, rank=RANK, world_size=WORLD_SIZE)
-    except:
-        print("NO EVAL DATA FOUND")
-        eval_loader = eval_metadata = None
+    if not config.skip_eval:
+        try:
+            eval_loader,  eval_metadata  = create_dataloader(config, "test", test_set_mode=True, epochs_per_iter=1, global_batch_size=config.global_batch_size, rank=RANK, world_size=WORLD_SIZE)
+        except:
+            print("NO EVAL DATA FOUND")
+            eval_loader = eval_metadata = None
 
-    try:
-        evaluators = create_evaluators(config, eval_metadata)
-    except:
-        print("No evaluator found")
+        try:
+            evaluators = create_evaluators(config, eval_metadata)
+        except:
+            print("No evaluator found")
+            evaluators = []
+    else:
+        eval_loader = eval_metadata = None
         evaluators = []
 
     # Train state
@@ -587,7 +634,7 @@ def launch(hydra_config: DictConfig):
     ema_helper = None
     if RANK == 0:
         progress_bar = tqdm.tqdm(total=train_state.total_steps)
-        wandb.init(project=config.project_name, name=config.run_name, config=config.model_dump(), settings=wandb.Settings(_disable_stats=True))  # type: ignore
+        wandb.init(project=config.project_name, name=config.run_name, config=config.model_dump(), settings=wandb.Settings(_disable_stats=False))  # type: ignore
         wandb.log({"num_params": sum(x.numel() for x in train_state.model.parameters())}, step=0)
         save_code_and_config(config)
     if config.ema:
@@ -596,6 +643,7 @@ def launch(hydra_config: DictConfig):
         ema_helper.register(train_state.model)
 
     # Training Loop
+    final_ema_samples_per_sec: float = 0.0
     for _iter_id in range(total_iters):
         print (f"[Rank {RANK}, World Size {WORLD_SIZE}]: Epoch {_iter_id * train_epochs_per_iter}")
 
@@ -603,16 +651,32 @@ def launch(hydra_config: DictConfig):
         if RANK == 0:
             print("TRAIN")
         train_state.model.train()
+        # Throughput meter (samples/sec) with EMA smoothing
+        last_step_time = time.time()
+        ema_samples_per_sec: float = 0.0
         for set_name, batch, global_batch_size in train_loader:
             metrics = train_batch(config, train_state, batch, global_batch_size, rank=RANK, world_size=WORLD_SIZE)
 
             if RANK == 0 and metrics is not None:
+                # Update throughput
+                now = time.time()
+                dt = max(now - last_step_time, 1e-9)
+                inst_sps = float(global_batch_size) / dt
+                ema_samples_per_sec = inst_sps if ema_samples_per_sec == 0.0 else (0.9 * ema_samples_per_sec + 0.1 * inst_sps)
+                last_step_time = now
+                # Log and show in progress bar
                 wandb.log(metrics, step=train_state.step)
+                wandb.log({"train/samples_per_sec": ema_samples_per_sec}, step=train_state.step)
+                progress_bar.set_postfix_str(f"{ema_samples_per_sec:.1f} samp/s")  # type: ignore
+                # Log GPU metrics every 5 steps for better monitoring
+                if train_state.step % 5 == 0:
+                    log_gpu_metrics(train_state.step)
                 progress_bar.update(train_state.step - progress_bar.n)  # type: ignore
+                final_ema_samples_per_sec = ema_samples_per_sec
             if config.ema:
                 ema_helper.update(train_state.model)
 
-        if _iter_id >= config.min_eval_interval:
+        if (not config.skip_eval) and (_iter_id >= config.min_eval_interval):
             ############ Evaluation
             if RANK == 0:
                 print("EVALUATE")
@@ -648,6 +712,8 @@ def launch(hydra_config: DictConfig):
     if dist.is_initialized():
         dist.destroy_process_group()
     wandb.finish()
+    if RANK == 0:
+        print(f"Final samples/s: {final_ema_samples_per_sec:.1f}")
 
 
 if __name__ == "__main__":

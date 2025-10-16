@@ -1,0 +1,12 @@
+.venv/*
+checkpoints/*
+data/arc1concept-aug-1000/
+data/arc1concept-aug-300/
+data/arc2concept-aug-1000/
+data/sudoku-extreme-1k-aug-1000/
+data/maze-hard-1k-aug-1000/
+wandb/*
+outputs/*
+logs/*
+__pycache__
+data/*

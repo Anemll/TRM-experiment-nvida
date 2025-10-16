@@ -1,4 +1,51 @@
+
+
+QUICK START to benchmark samples/sec on NVIDIA GPUs
+Original GitHub: https://github.com/AlexiaJM/TinyRecursiveModels
+
+Notes (IRL benchmarking):
+- Ensure a recent NVIDIA driver and CUDA 12.x runtime. Install PyTorch that matches your CUDA (see Requirements below).
+- Datasets must exist on disk (see build step). Adjust `--input-file-prefix` if your ARC-AGI files live elsewhere.
+- You can disable W&B with `WANDB_MODE=disabled` (as shown). To change epochs, pass `epochs=<N>` (defaults come from `config/cfg_pretrain.yaml`).
+- For multi-GPU on one node, prefer torchrun; example added under Experiments.
+- If `adam-atan2` fails to build/install on your system, training will automatically fall back to `torch.optim.Adam`. You can safely proceed; throughput numbers remain comparable for quick tests.
+- To change batch size, modify `global_batch_size=<N>` in the command. Increase until you hit OOM, then step down. Throughput often scales with batch size up to a point; adjust `arch.halt_max_steps` if needed to fit VRAM.
+- test with different global_batch_size=60.
+RTX 5070 with 12GB , batch 60 archies 120.6 samples/s
+
+
+Create dataset (ARC-AGI-1):
+```bash
+python -m dataset.build_arc_dataset \
+  --input-file-prefix kaggle/combined/arc-agi \
+  --output-dir data/arc1concept-aug-1000 \
+  --subsets training evaluation concept \
+  --test-set-name evaluation
+```
+
+Quick benchmark run:
+```bash
+WANDB_MODE=disabled python pretrain.py \
+  arch=trm \
+  data_paths=["data/arc1concept-aug-1000"] \
+  arch.L_layers=2 \
+  arch.H_cycles=3 arch.L_cycles=4 \
+  arch.halt_max_steps=16 \
+  global_batch_size=60 \
+  epochs=2 eval_interval=1 skip_eval=True \
+  +run_name=resume_from_11807 \
+  ema=True \
+  lr_warmup_steps=0
+```
+
+
+
 # Less is More: Recursive Reasoning with Tiny Networks
+
+
+
+
+
 
 This is the codebase for the paper: "Less is More: Recursive Reasoning with Tiny Networks". TRM is a recursive reasoning approach that achieves amazing scores of 45% on ARC-AGI-1 and 8% on ARC-AGI-2 using a tiny 7M parameters neural network.
 

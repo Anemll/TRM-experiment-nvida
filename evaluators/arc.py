@@ -106,15 +106,19 @@ class ARC:
     
     def result(self, save_path: Optional[str], rank: int, world_size: int, group: Optional[torch.distributed.ProcessGroup] = None) -> Optional[Dict[str, float]]:
         # Gather predictions to rank 0 for voting
-        global_hmap_preds = [None for _ in range(world_size)] if rank == 0 else None
-        dist.gather_object((self._local_hmap, self._local_preds), global_hmap_preds, dst=0, group=group)
-        
-        # Rank 0 logic
-        if rank != 0:
-            return
+        if dist.is_initialized():
+            global_hmap_preds = [None for _ in range(world_size)] if rank == 0 else None
+            dist.gather_object((self._local_hmap, self._local_preds), global_hmap_preds, dst=0, group=group)
+            # Non-zero ranks are done
+            if rank != 0:
+                return
+        else:
+            # Single-process (no default process group): use local data directly on rank 0
+            global_hmap_preds = [(self._local_hmap, self._local_preds)]
 
         submission = {}
         correct = [0.0 for _ in range(len(self.pass_Ks))]
+        puzzles_solved = [0 for _ in range(len(self.pass_Ks))]
 
         for name, puzzle in self.test_puzzles.items():
             # Process test examples in this puzzle
@@ -162,9 +166,11 @@ class ARC:
                 
                 submission[name].append({f"attempt_{i + 1}": grid.tolist() for i, grid in enumerate(pred_grids)})
 
-            # Total correctness
+            # Total correctness and solved counts (all tests correct)
             for i in range(len(self.pass_Ks)):
                 correct[i] += num_test_correct[i] / len(puzzle["test"])
+                if num_test_correct[i] == len(puzzle["test"]):
+                    puzzles_solved[i] += 1
 
         # Save submission
         if save_path is not None:
@@ -172,6 +178,11 @@ class ARC:
                 json.dump(submission, f)
 
         # Final result
-        all_results = {f"ARC/pass@{k}": correct[i] / len(self.test_puzzles) for i, k in enumerate(self.pass_Ks)}
+        num_puzzles = len(self.test_puzzles)
+        all_results = {f"ARC/pass@{k}": correct[i] / num_puzzles for i, k in enumerate(self.pass_Ks)}
+        # Add strict solved counts and denominator to metrics
+        for i, k in enumerate(self.pass_Ks):
+            all_results[f"ARC/puzzles_solved@{k}"] = float(puzzles_solved[i])
+        all_results["ARC/num_puzzles"] = float(num_puzzles)
 
         return all_results
